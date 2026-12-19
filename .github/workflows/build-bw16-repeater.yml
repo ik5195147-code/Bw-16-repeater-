@@ -28,6 +28,23 @@ jobs:
           sed -i -E 's/(#define[[:space:]]+CONFIG_EXAMPLE_WLAN_REPEATER)[[:space:]]+0/\1 1/' "$F"
           grep -n "CONFIG_EXAMPLE_WLAN_REPEATER" "$F"
 
+      - name: Set repeater name and password
+        run: |
+          S=$(find sdk -name example_wlan_repeater.c | head -n 1)
+          sed -i -E 's/char \*ssid = "[^"]*";/char *ssid = "RepeaterMode1";/' "$S"
+          sed -i -E 's/char \*password = "[^"]*";/char *password = "Repeater1234";/' "$S"
+          grep -n -E 'char \*(ssid|password)|int channel' "$S"
+          grep -q 'RepeaterMode1' "$S" || (echo "SSID patch did not apply" && exit 1)
+          grep -q 'Repeater1234' "$S" || (echo "Password patch did not apply" && exit 1)
+
+      - name: Show repeater source
+        run: |
+          S=$(find sdk -name example_wlan_repeater.c | head -n 1)
+          echo "FILE: $S"
+          cat "$S"
+          mkdir -p out
+          cp "$S" out/example_wlan_repeater.c.txt
+
       - name: Build (LP then HP)
         run: |
           G=$(find sdk -maxdepth 4 -type d -name "GCC-RELEASE" | grep realtek_amebaD_va0_example | head -n 1)
@@ -37,7 +54,7 @@ jobs:
 
       - name: Collect .bin files
         run: |
-          mkdir out
+          mkdir -p out
           find sdk -path "*asdk/image/*.bin" -exec cp {} out/ \;
           ls -l out
 
