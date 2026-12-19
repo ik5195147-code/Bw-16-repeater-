@@ -1,8 +1,4 @@
- name: Build BW16 repeater firmware
-
-# Put this file in your repo at: .github/workflows/build-bw16-repeater.yml
-# Then: GitHub -> Actions tab -> "Build BW16 repeater firmware" -> Run workflow
-# UNTESTED first version: if a step fails, paste the red log here and it gets fixed.
+name: Build BW16 repeater firmware
 
 on:
   workflow_dispatch:
