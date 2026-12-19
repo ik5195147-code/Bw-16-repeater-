@@ -37,6 +37,298 @@ jobs:
           grep -q 'RepeaterMode1' "$S" || (echo "SSID patch did not apply" && exit 1)
           grep -q 'Repeater1234' "$S" || (echo "Password patch did not apply" && exit 1)
 
+      - name: Add web interface
+        run: |
+          cat > bw16_web.c <<'BW16_WEB_EOF'
+          /* ===== BW16 web interface (inserted by build) ===== */
+          #include <httpd/httpd.h>
+
+          #define BW16_WEB_USER   "admin"
+          #define BW16_WEB_PASS   "Repeater1234"
+          #define BW16_PAGE_MAX   4096
+          #define BW16_BODY_MAX   512
+
+          static char g_conn_ssid[33];
+          static char g_conn_pass[65];
+          static rtw_security_t g_conn_sec = RTW_SECURITY_OPEN;
+          static volatile int g_conn_busy = 0;
+          static volatile int g_conn_result = 1;   /* 1 = never tried, 0 = ok, other = failed */
+
+          static void bw16_html_escape(char *dst, size_t dst_len, const char *src)
+          {
+          	size_t n = 0;
+          	while (*src && n + 7 < dst_len) {
+          		if (*src == '<')      { memcpy(dst + n, "&lt;", 4);   n += 4; }
+          		else if (*src == '>') { memcpy(dst + n, "&gt;", 4);   n += 4; }
+          		else if (*src == '&') { memcpy(dst + n, "&amp;", 5);  n += 5; }
+          		else if (*src == '"') { memcpy(dst + n, "&quot;", 6); n += 6; }
+          		else                  { dst[n++] = *src; }
+          		src++;
+          	}
+          	dst[n] = '\0';
+          }
+
+          static int bw16_hex_val(char c)
+          {
+          	if (c >= '0' && c <= '9') return c - '0';
+          	if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+          	if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+          	return -1;
+          }
+
+          static void bw16_form_get(const char *body, const char *key, char *out, size_t out_len)
+          {
+          	size_t klen = strlen(key);
+          	const char *p = body;
+          	out[0] = '\0';
+          	while (p && *p) {
+          		if (strncmp(p, key, klen) == 0 && p[klen] == '=') {
+          			size_t n = 0;
+          			p += klen + 1;
+          			while (*p && *p != '&' && n + 1 < out_len) {
+          				if (*p == '+') {
+          					out[n++] = ' ';
+          					p++;
+          				} else if (*p == '%' && bw16_hex_val(p[1]) >= 0 && bw16_hex_val(p[2]) >= 0) {
+          					out[n++] = (char)(bw16_hex_val(p[1]) * 16 + bw16_hex_val(p[2]));
+          					p += 3;
+          				} else {
+          					out[n++] = *p++;
+          				}
+          			}
+          			out[n] = '\0';
+          			return;
+          		}
+          		p = strchr(p, '&');
+          		if (p) p++;
+          	}
+          }
+
+          static void bw16_send_html(struct httpd_conn *conn, char *status, const char *body)
+          {
+          	httpd_response_write_header_start(conn, status, "text/html", strlen(body));
+          	httpd_response_write_header(conn, "Connection", "close");
+          	httpd_response_write_header_finish(conn);
+          	httpd_response_write_data(conn, (uint8_t *)body, strlen(body));
+          }
+
+          static void bw16_connect_task(void *param)
+          {
+          	int ret;
+          	int key_id = (g_conn_sec == RTW_SECURITY_WEP_PSK) ? 0 : -1;
+          	( void ) param;
+
+          	/* let the HTTP response reach the browser first */
+          	vTaskDelay(2 * configTICK_RATE_HZ);
+          	wifi_disconnect();
+          	vTaskDelay(configTICK_RATE_HZ / 2);
+
+          	ret = wifi_connect(g_conn_ssid, g_conn_sec, g_conn_pass,
+          			(int)strlen(g_conn_ssid), (int)strlen(g_conn_pass), key_id, NULL);
+          	if (ret == RTW_SUCCESS)
+          		LwIP_DHCP(0, DHCP_START);
+
+          	g_conn_result = ret;
+          	g_conn_busy = 0;
+          	vTaskDelete(NULL);
+          }
+
+          static void bw16_home_cb(struct httpd_conn *conn)
+          {
+          	char *page;
+          	char ssid_esc[140];
+          	char last[48];
+          	rtw_wifi_setting_t st;
+          	int rssi = 0, ch = 0;
+          	int up;
+          	uint8_t *ip;
+          	uint8_t *mac;
+
+          	if (!httpd_request_is_method(conn, "GET")) {
+          		httpd_response_method_not_allowed(conn, NULL);
+          		httpd_conn_close(conn);
+          		return;
+          	}
+          	page = (char *)malloc(BW16_PAGE_MAX);
+          	if (!page) {
+          		httpd_response_internal_server_error(conn, NULL);
+          		httpd_conn_close(conn);
+          		return;
+          	}
+
+          	memset(&st, 0, sizeof(st));
+          	ssid_esc[0] = '\0';
+          	up = (wifi_is_connected_to_ap() == RTW_SUCCESS);
+          	if (up) {
+          		wifi_get_setting(WLAN0_NAME, &st);
+          		wifi_get_rssi(&rssi);
+          		wifi_get_channel(&ch);
+          		bw16_html_escape(ssid_esc, sizeof(ssid_esc), (const char *)st.ssid);
+          	}
+          	ip = LwIP_GetIP(&xnetif[NET_IF_NUM - 1]);
+          	mac = LwIP_GetMAC(&xnetif[0]);
+
+          	if (g_conn_busy)
+          		strcpy(last, "Connecting...");
+          	else if (g_conn_result == 1)
+          		strcpy(last, "-");
+          	else if (g_conn_result == 0)
+          		strcpy(last, "Last attempt: OK");
+          	else
+          		strcpy(last, "Last attempt: FAILED");
+
+          	snprintf(page, BW16_PAGE_MAX,
+          		"<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
+          		"<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+          		"<title>BW16 Repeater</title>"
+          		"<style>body{font-family:sans-serif;background:#111;color:#eee;margin:0;padding:16px;max-width:480px}"
+          		"h2{margin:0 0 12px}table{width:100%%;border-collapse:collapse;margin-bottom:16px}"
+          		"td{padding:6px 4px;border-bottom:1px solid #333}td:first-child{color:#9ab}"
+          		"input,select,button{width:100%%;box-sizing:border-box;padding:10px;margin:4px 0 10px;font-size:16px;"
+          		"background:#222;color:#eee;border:1px solid #444;border-radius:6px}"
+          		"button{background:#2a7;border:0;font-weight:bold}</style></head><body>"
+          		"<h2>BW16 Repeater</h2>"
+          		"<table>"
+          		"<tr><td>Upstream</td><td>%s%s</td></tr>"
+          		"<tr><td>Channel / RSSI</td><td>%d / %d dBm</td></tr>"
+          		"<tr><td>Repeater IP</td><td>%d.%d.%d.%d</td></tr>"
+          		"<tr><td>Repeater MAC</td><td>%02x:%02x:%02x:%02x:%02x:%02x</td></tr>"
+          		"<tr><td>Status</td><td>%s</td></tr>"
+          		"</table>"
+          		"<h2>Connect to router</h2>"
+          		"<form method=\"post\" action=\"/connect\">"
+          		"Router name (SSID)<input name=\"ssid\" maxlength=\"32\" required>"
+          		"Security<select name=\"sec\">"
+          		"<option value=\"wpa2\">WPA/WPA2-Personal</option>"
+          		"<option value=\"wpa3\">WPA3-Personal</option>"
+          		"<option value=\"wpa23\">WPA2/WPA3-Personal (mixed)</option>"
+          		"<option value=\"wep\">WEP</option>"
+          		"<option value=\"open\">Open (no password)</option></select>"
+          		"Password<input name=\"pass\" type=\"password\" maxlength=\"64\">"
+          		"<button type=\"submit\">Connect</button></form>"
+          		"</body></html>",
+          		up ? "connected: " : "not connected", ssid_esc,
+          		ch, rssi,
+          		ip[0], ip[1], ip[2], ip[3],
+          		mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
+          		last);
+
+          	bw16_send_html(conn, "200 OK", page);
+          	free(page);
+          	httpd_conn_close(conn);
+          }
+
+          static void bw16_connect_cb(struct httpd_conn *conn)
+          {
+          	char *body;
+          	char ssid[33];
+          	char pass[65];
+          	char sec[12];
+          	size_t len;
+          	rtw_security_t t;
+
+          	if (!httpd_request_is_method(conn, "POST")) {
+          		httpd_response_method_not_allowed(conn, NULL);
+          		httpd_conn_close(conn);
+          		return;
+          	}
+          	len = conn->request.content_len;
+          	if (len == 0 || len > BW16_BODY_MAX) {
+          		httpd_response_bad_request(conn, "Bad request");
+          		httpd_conn_close(conn);
+          		return;
+          	}
+          	body = (char *)malloc(len + 1);
+          	if (!body) {
+          		httpd_response_internal_server_error(conn, NULL);
+          		httpd_conn_close(conn);
+          		return;
+          	}
+          	memset(body, 0, len + 1);
+          	httpd_request_read_data(conn, (uint8_t *)body, len);
+
+          	bw16_form_get(body, "ssid", ssid, sizeof(ssid));
+          	bw16_form_get(body, "pass", pass, sizeof(pass));
+          	bw16_form_get(body, "sec", sec, sizeof(sec));
+          	free(body);
+
+          	if (!strcmp(sec, "open"))       t = RTW_SECURITY_OPEN;
+          	else if (!strcmp(sec, "wep"))   t = RTW_SECURITY_WEP_PSK;
+          	else if (!strcmp(sec, "wpa3"))  t = RTW_SECURITY_WPA3_AES_PSK;
+          	else if (!strcmp(sec, "wpa23")) t = RTW_SECURITY_WPA2_WPA3_MIXED;
+          	else                            t = RTW_SECURITY_WPA_WPA2_MIXED_PSK;
+
+          	if (ssid[0] == '\0') {
+          		httpd_response_bad_request(conn, "Router name is empty");
+          		httpd_conn_close(conn);
+          		return;
+          	}
+          	if (t == RTW_SECURITY_OPEN)
+          		pass[0] = '\0';
+          	else if ((t == RTW_SECURITY_WEP_PSK && strlen(pass) < 5) ||
+          	         (t != RTW_SECURITY_WEP_PSK && strlen(pass) < 8)) {
+          		httpd_response_bad_request(conn, "Password too short");
+          		httpd_conn_close(conn);
+          		return;
+          	}
+          	if (g_conn_busy) {
+          		httpd_response_too_many_requests(conn, "Already connecting, wait a moment");
+          		httpd_conn_close(conn);
+          		return;
+          	}
+
+          	strcpy(g_conn_ssid, ssid);
+          	strcpy(g_conn_pass, pass);
+          	g_conn_sec = t;
+          	g_conn_busy = 1;
+          	if (xTaskCreate(bw16_connect_task, "bw16_conn", 2048, NULL, tskIDLE_PRIORITY + 1, NULL) != pdPASS) {
+          		g_conn_busy = 0;
+          		httpd_response_internal_server_error(conn, NULL);
+          		httpd_conn_close(conn);
+          		return;
+          	}
+
+          	bw16_send_html(conn, "200 OK",
+          		"<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
+          		"<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"></head>"
+          		"<body style=\"font-family:sans-serif;background:#111;color:#eee;padding:16px\">"
+          		"<h3>Connecting...</h3><p>Wait about 20 seconds, then open the page again.</p>"
+          		"<p><a style=\"color:#6cf\" href=\"/\">Back</a></p></body></html>");
+          	httpd_conn_close(conn);
+          }
+
+          static void bw16_web_start(void)
+          {
+          	httpd_setup_user_password(BW16_WEB_USER, BW16_WEB_PASS);
+          	httpd_reg_page_callback("/", bw16_home_cb);
+          	httpd_reg_page_callback("/index.htm", bw16_home_cb);
+          	httpd_reg_page_callback("/connect", bw16_connect_cb);
+          	if (httpd_start(80, 3, 6144, HTTPD_THREAD_SINGLE, HTTPD_SECURE_NONE) != 0) {
+          		printf("\n\r[BW16_WEB] ERROR: httpd_start failed\n");
+          		httpd_clear_page_callbacks();
+          	} else {
+          		printf("\n\r[BW16_WEB] web interface started on port 80\n");
+          	}
+          }
+          /* ===== end BW16 web interface ===== */
+
+
+          BW16_WEB_EOF
+          python3 - <<'PYEOF'
+          import glob, re
+          f = glob.glob("sdk/**/example_wlan_repeater.c", recursive=True)[0]
+          s = open(f).read()
+          web = open("bw16_web.c").read()
+          m1 = "static void example_wlan_repeater_thread(void *param)"
+          assert m1 in s, "thread marker not found"
+          s = s.replace(m1, web + "\n" + m1, 1)
+          s, n = re.subn(r"(\n[ \t]*)vTaskDelete\(NULL\);(\s*\}\s*void example_wlan_repeater\()", r"\1bw16_web_start();\1vTaskDelete(NULL);\2", s, count=1)
+          assert n == 1, "end-of-thread marker not found"
+          open(f, "w").write(s)
+          print("web interface inserted into", f)
+          PYEOF
+          grep -n -E "bw16_web_start|BW16_WEB_USER" $(find sdk -name example_wlan_repeater.c | head -n 1)
+
       - name: Show repeater source
         run: |
           S=$(find sdk -name example_wlan_repeater.c | head -n 1)
@@ -44,41 +336,6 @@ jobs:
           cat "$S"
           mkdir -p out
           cp "$S" out/example_wlan_repeater.c.txt
-
-      - name: Dump SDK API for web interface
-        run: |
-          mkdir -p out
-          {
-            for p in httpd.h example_httpd.c wifi_constants.h wifi_conf.h; do
-              for f in $(find sdk -name "$p" | head -n 1); do
-                echo "=============== $f"
-                cat "$f"
-              done
-            done
-            echo "=============== platform_opts.h defines"
-            P=$(find sdk -name platform_opts.h -path "*realtek_amebaD_va0_example*inc_hp*" | head -n 1)
-            grep -n -E "CONFIG_BRIDGE|FAST_CONNECT|HTTPD|CONFIG_LWIP_LAYER" "$P"
-            echo "=============== bridge and httpd files"
-            find sdk -iname "*bridge*" | head -n 50
-            find sdk -iname "*httpd*" | head -n 50
-          } > out/sdk-api.txt 2>&1
-          wc -c out/sdk-api.txt
-
-      - name: Dump extra SDK sources for web interface
-        run: |
-          mkdir -p out
-          {
-            for p in wifi_structures.h lwip_netconf.h atcmd_wifi.c example_wlan_fast_connect.c wlan_fast_connect.c bridgeif.c; do
-              for f in $(find sdk -name "$p" -path "*lwip_v2.2.0*" -o -name "$p" ! -path "*lwip_v2*" | head -n 1); do
-                echo "=============== $f"
-                cat "$f"
-              done
-            done
-            echo "=============== platform_opts.h around bridge"
-            P=$(find sdk -name platform_opts.h -path "*realtek_amebaD_va0_example*inc_hp*" | head -n 1)
-            sed -n 735,770p "$P"
-          } > out/sdk-api2.txt 2>&1
-          wc -c out/sdk-api2.txt
 
       - name: Build (LP then HP)
         run: |
@@ -92,6 +349,19 @@ jobs:
           mkdir -p out
           find sdk -path "*asdk/image/*.bin" -exec cp {} out/ \;
           ls -l out
+
+      - name: Make single full image
+        run: |
+          python3 - <<'PYEOF'
+          parts = [(0x0000, "out/km0_boot_all.bin"), (0x4000, "out/km4_boot_all.bin"), (0x6000, "out/km0_km4_image2.bin")]
+          end = max(o + len(open(f, "rb").read()) for o, f in parts)
+          img = bytearray(b"\xff" * end)
+          for o, f in parts:
+              d = open(f, "rb").read()
+              img[o:o + len(d)] = d
+          open("out/BW16_repeater_full_0x08000000.bin", "wb").write(img)
+          print("full image bytes:", len(img))
+          PYEOF
 
       - uses: actions/upload-artifact@v4
         with:
