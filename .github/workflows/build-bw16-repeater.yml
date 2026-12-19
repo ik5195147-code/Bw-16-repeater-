@@ -45,6 +45,25 @@ jobs:
           mkdir -p out
           cp "$S" out/example_wlan_repeater.c.txt
 
+      - name: Dump SDK API for web interface
+        run: |
+          mkdir -p out
+          {
+            for p in httpd.h example_httpd.c wifi_constants.h wifi_conf.h; do
+              for f in $(find sdk -name "$p" | head -n 1); do
+                echo "=============== $f"
+                cat "$f"
+              done
+            done
+            echo "=============== platform_opts.h defines"
+            P=$(find sdk -name platform_opts.h -path "*realtek_amebaD_va0_example*inc_hp*" | head -n 1)
+            grep -n -E "CONFIG_BRIDGE|FAST_CONNECT|HTTPD|CONFIG_LWIP_LAYER" "$P"
+            echo "=============== bridge and httpd files"
+            find sdk -iname "*bridge*" | head -n 50
+            find sdk -iname "*httpd*" | head -n 50
+          } > out/sdk-api.txt 2>&1
+          wc -c out/sdk-api.txt
+
       - name: Build (LP then HP)
         run: |
           G=$(find sdk -maxdepth 4 -type d -name "GCC-RELEASE" | grep realtek_amebaD_va0_example | head -n 1)
