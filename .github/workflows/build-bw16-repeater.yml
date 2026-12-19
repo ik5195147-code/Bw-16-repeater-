@@ -64,6 +64,22 @@ jobs:
           } > out/sdk-api.txt 2>&1
           wc -c out/sdk-api.txt
 
+      - name: Dump extra SDK sources for web interface
+        run: |
+          mkdir -p out
+          {
+            for p in wifi_structures.h lwip_netconf.h atcmd_wifi.c example_wlan_fast_connect.c wlan_fast_connect.c bridgeif.c; do
+              for f in $(find sdk -name "$p" -path "*lwip_v2.2.0*" -o -name "$p" ! -path "*lwip_v2*" | head -n 1); do
+                echo "=============== $f"
+                cat "$f"
+              done
+            done
+            echo "=============== platform_opts.h around bridge"
+            P=$(find sdk -name platform_opts.h -path "*realtek_amebaD_va0_example*inc_hp*" | head -n 1)
+            sed -n 735,770p "$P"
+          } > out/sdk-api2.txt 2>&1
+          wc -c out/sdk-api2.txt
+
       - name: Build (LP then HP)
         run: |
           G=$(find sdk -maxdepth 4 -type d -name "GCC-RELEASE" | grep realtek_amebaD_va0_example | head -n 1)
