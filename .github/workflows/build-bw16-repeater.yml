@@ -1,0 +1,47 @@
+name: Build BW16 repeater firmware
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Install helpers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential git libc6-i386 python3
+
+      - name: Get Realtek AmebaD SDK
+        run: git clone --depth 1 https://github.com/Ameba-AIoT/ameba-rtos-d.git sdk
+
+      - name: Show SDK layout
+        run: |
+          ls sdk
+          find sdk -maxdepth 4 -type d -name "GCC-RELEASE"
+          find sdk -name platform_opts.h -path "*inc_hp*"
+
+      - name: Enable the wlan_repeater example
+        run: |
+          F=$(find sdk -name platform_opts.h -path "*realtek_amebaD_va0_example*inc_hp*" | head -n 1)
+          echo "Using $F"
+          sed -i -E 's/(#define[[:space:]]+CONFIG_EXAMPLE_WLAN_REPEATER)[[:space:]]+0/\1 1/' "$F"
+          grep -n "CONFIG_EXAMPLE_WLAN_REPEATER" "$F"
+
+      - name: Build (LP then HP)
+        run: |
+          G=$(find sdk -maxdepth 4 -type d -name "GCC-RELEASE" | grep realtek_amebaD_va0_example | head -n 1)
+          echo "Using $G"
+          make -C "$G/project_lp" all
+          make -C "$G/project_hp" all
+
+      - name: Collect .bin files
+        run: |
+          mkdir out
+          find sdk -path "*asdk/image/*.bin" -exec cp {} out/ \;
+          ls -l out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bw16-repeater-bins
+          path: out/
